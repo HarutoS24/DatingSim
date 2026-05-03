@@ -33,6 +33,12 @@ type TokenUsage struct {
 
 // toTokenUsage は anthropic.Usage を DTO に変換する。
 func toTokenUsage(u anthropic.Usage) *TokenUsage {
+	return &TokenUsage{
+		InputTokens:         u.InputTokens,
+		OutputTokens:        u.OutputTokens,
+		CacheReadTokens:     u.CacheReadInputTokens,
+		CacheCreationTokens: u.CacheCreationInputTokens,
+	}
 }
 
 // ChatTurn は1メッセージのやりとりを表す。
@@ -49,6 +55,7 @@ type ChatTurn struct {
 
 // joinTexts は ChatTurn の Texts を改行で連結して1メッセージ文字列として返す（LLMコンテキスト構築用）。
 func (t ChatTurn) joinTexts() string {
+	return strings.Join(t.Texts, "\n")
 }
 
 // DiscussionTurn は議論モード内の1往復。
@@ -135,6 +142,7 @@ type ChatHandler struct {
 }
 
 func NewChatHandler(c *llm.Client) *ChatHandler {
+	return &ChatHandler{llmClient: c}
 }
 
 // --- Tool definitions (structured output via Anthropic Tool Use) ---
@@ -238,11 +246,89 @@ var replyTool = llm.ToolSpec{
 // 入力: 過去履歴 + コーチからのアドバイス（+ 議論履歴 + 強制終了フラグ）。
 // 出力: kind 別ユニオン（送信メッセージ or 追加情報リクエスト）。
 func (h *ChatHandler) ServeAvatarTurn(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	var req avatarTurnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.PersonaID == "" {
+		req.PersonaID = "persona_001"
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	resp, err := h.generateAvatar(ctx, req.PersonaID, req.History, req.Advice, req.DiscussionLog, req.ForceFinish, req.LearnedMemos)
+	if err != nil {
+		log.Printf("avatar generation failed: %v", err)
+		writeError(w, http.StatusBadGateway, "avatar generation failed: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ServePartnerTurn は POST /api/chat/partner を処理する。
 // 入力: 末尾にアバター発言を含む履歴。出力: 相手の返信本文と status。
 func (h *ChatHandler) ServePartnerTurn(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	var req partnerTurnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.PersonaID == "" {
+		req.PersonaID = "persona_001"
+	}
+	if len(req.History) == 0 || req.History[len(req.History)-1].Role != roleAvatar {
+		writeError(w, http.StatusBadRequest, "history must end with an avatar turn")
+		return
+	}
+
+	// 累積会話時間（partner ターンの replyDelaySeconds 合計）が閾値を超えていたら、
+	// LLM 呼び出しをスキップして「相手がアプリに飽きた」固定応答を返す。
+	// ここで履歴に既に入っている partner ターン分だけで超えていれば即終了。
+	prevElapsed := sumPartnerDelays(req.History)
+	if prevElapsed >= maxCumulativeSeconds {
+		// バブル時間表示が消えないよう symbolic な遅延値（=数時間相当）を返す
+		writeJSON(w, http.StatusOK, buildBoredOutResponse(7200))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	msg, status, delay, usage, err := h.generatePartner(ctx, req.PersonaID, req.History)
+	if err != nil {
+		log.Printf("partner generation failed: %v", err)
+		writeError(w, http.StatusBadGateway, "partner generation failed: "+err.Error())
+		return
+	}
+	clampedDelay := clampDelay(delay)
+
+	// 今ターンの delay を加えた合計が閾値を跨いだ場合も「飽きた」演出に上書きする。
+	// LLM の生成結果は捨て、固定文言＋ended_chat で終わらせる。
+	// LLM コール自体はもう発生しているので usage は計上する（捨てない）。
+	if prevElapsed+clampedDelay >= maxCumulativeSeconds {
+		// 跨いだ瞬間の delay は LLM が出した値をそのまま使う（演出として「飽きた瞬間の最後の一言」）。
+		resp := buildBoredOutResponse(clampedDelay)
+		resp.Usage = usage
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, partnerTurnResponse{
+		PartnerMessages:   splitIntoBubbles(msg),
+		Status:            status,
+		ReplyDelaySeconds: clampedDelay,
+		Usage:             usage,
+	})
 }
 
 // ServeAvatarCheck は POST /api/chat/avatar/check を処理する。
@@ -252,6 +338,34 @@ func (h *ChatHandler) ServePartnerTurn(w http.ResponseWriter, r *http.Request) {
 // 入力: 履歴（末尾に直近の partner 発言を含む前提）+ learnedMemos
 // 出力: kind="request_info"（議論したい・question/reason 付き）or kind="no_discussion"
 func (h *ChatHandler) ServeAvatarCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	var req avatarCheckRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if req.PersonaID == "" {
+		req.PersonaID = "persona_001"
+	}
+	// 履歴末尾は partner 発言である前提（「相手からの返信が届いた直後」の判定なので）
+	if len(req.History) == 0 || req.History[len(req.History)-1].Role != rolePartner {
+		writeError(w, http.StatusBadRequest, "history must end with a partner turn")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	resp, err := h.generateAvatarCheck(ctx, req.PersonaID, req.History, req.LearnedMemos)
+	if err != nil {
+		log.Printf("avatar check failed: %v", err)
+		writeError(w, http.StatusBadGateway, "avatar check failed: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- Generation ---
@@ -460,6 +574,45 @@ func (h *ChatHandler) generateAvatar(
 // generatePartner は相手視点の履歴（末尾にアバター発言を含む）から相手の返信を生成する。
 // 戻り値: (message, status, replyDelaySeconds, usage, err)
 func (h *ChatHandler) generatePartner(ctx context.Context, personaID string, history []ChatTurn) (string, string, int, *TokenUsage, error) {
+	turns := make([]llm.Turn, 0, len(history))
+	for _, t := range history {
+		joined := t.joinTexts()
+		switch t.Role {
+		case roleAvatar:
+			turns = append(turns, llm.Turn{Role: "user", Text: joined})
+		case rolePartner:
+			turns = append(turns, llm.Turn{Role: "assistant", Text: joined})
+		}
+	}
+	persona := prompt.GetPersona(personaID)
+	system := prompt.BuildPartnerSystemPrompt(persona, prompt.DefaultAvatar.PublicProfile())
+	res, usage, err := h.llmClient.GenerateWithTool(ctx, llm.GenerateOptions{
+		// コスト優先で Haiku 4.5 を採用（partner 生成）。
+		Model:       anthropic.ModelClaudeHaiku4_5,
+		SystemFixed: system,
+		Messages:    turns,
+		MaxTokens:   400,
+		Temperature: 0.9,
+	}, []llm.ToolSpec{replyTool}, replyToolName)
+	if err != nil {
+		return "", "", 0, nil, err
+	}
+
+	var parsed struct {
+		Message           string `json:"message"`
+		Status            string `json:"status"`
+		ReplyDelaySeconds int    `json:"reply_delay_seconds"`
+	}
+	if err := json.Unmarshal(res.Input, &parsed); err != nil {
+		return "", "", 0, nil, fmt.Errorf("parse partner tool input: %w", err)
+	}
+	if parsed.Message == "" {
+		return "", "", 0, nil, errors.New("partner returned empty message")
+	}
+	if parsed.Status == "" {
+		parsed.Status = "ongoing"
+	}
+	return parsed.Message, parsed.Status, parsed.ReplyDelaySeconds, toTokenUsage(usage), nil
 }
 
 // maxCumulativeSeconds は「累積会話時間（partner の replyDelaySeconds 合計）」がこの値を超えると、
@@ -471,16 +624,44 @@ const maxCumulativeSeconds = 86400
 // avatar ターン（プレイヤー操作キャラ）の delay は累積対象外。「相手がどれだけ待ったか」は
 // プレイヤー責任ではないし、ゲームバランス上もアバター時間まで圧迫すると不公平になるため。
 func sumPartnerDelays(history []ChatTurn) int {
+	total := 0
+	for _, t := range history {
+		if t.Role == rolePartner && t.ReplyDelaySeconds > 0 {
+			total += t.ReplyDelaySeconds
+		}
+	}
+	return total
 }
 
 // buildBoredOutResponse は「相手がアプリ自体に飽きた」ゲームオーバー時の固定応答を返す。
 // LLM を介さず、固定文言で ended_chat にする。
 func buildBoredOutResponse(delay int) partnerTurnResponse {
+	return partnerTurnResponse{
+		PartnerMessages: []string{
+			"ごめんなさい、なんかこのアプリ自体に飽きちゃって…。",
+			"今までありがとう、さよなら👋",
+		},
+		Status:            "ended_chat",
+		ReplyDelaySeconds: delay,
+		GameOverReason:    "partner_lost_interest",
+	}
 }
 
 // clampDelay は LLM が出力した秒数を許容範囲（1〜259200=3日）にクランプする。
 // LLM が枠外（0、負数、極端に大きな値）を出した場合の防御。0/未設定の時は 60 をフォールバック。
 func clampDelay(s int) int {
+	const minDelay = 1
+	const maxDelay = 259200
+	if s <= 0 {
+		return 60
+	}
+	if s > maxDelay {
+		return maxDelay
+	}
+	if s < minDelay {
+		return minDelay
+	}
+	return s
 }
 
 // splitIntoBubbles はLLMが返した1メッセージ文字列を、見かけ上の複数バブルに分割する。
@@ -495,10 +676,87 @@ func clampDelay(s int) int {
 // 注意: LLMの内部処理は一切変えない（Tool Use の出力は単一の message string のまま）。
 // このヘルパは見かけ上の演出（LINE風の連投表示）のためにバックエンド層でのみ後処理する。
 func splitIntoBubbles(text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return []string{""}
+	}
+
+	// 文区切りに使う句点集合
+	terminators := map[rune]bool{
+		'。': true, '！': true, '？': true,
+		'!': true, '?': true,
+	}
+	// 句点の直後に来ても前の文に吸収する記号（笑記号や長音）
+	// ※絵文字は Unicode 範囲で別途判定
+	tailAttach := func(r rune) bool {
+		if r == '〜' || r == '~' || r == '.' || r == '…' {
+			return true
+		}
+		if r == '笑' || r == 'w' || r == 'W' {
+			return true
+		}
+		if r == '）' || r == ')' || r == '」' || r == '』' {
+			return true
+		}
+		// 絵文字（Misc Symbols, Emoticons, Supplemental Symbols, Pictographs などの主要範囲）
+		if (r >= 0x1F300 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) ||
+			(r >= 0x1F000 && r <= 0x1F2FF) {
+			return true
+		}
+		return false
+	}
+
+	runes := []rune(text)
+	bubbles := []string{}
+	start := 0
+	for i := 0; i < len(runes); i++ {
+		if !terminators[runes[i]] {
+			continue
+		}
+		// 連続する句点を吸収
+		j := i
+		for j+1 < len(runes) && terminators[runes[j+1]] {
+			j++
+		}
+		// 句点直後の絵文字・笑記号・長音などを吸収
+		for j+1 < len(runes) && tailAttach(runes[j+1]) {
+			j++
+		}
+		seg := strings.TrimSpace(string(runes[start : j+1]))
+		if seg != "" {
+			bubbles = append(bubbles, seg)
+		}
+		start = j + 1
+		i = j
+	}
+	// 末尾に句点で終わらない残りがあれば追加
+	if start < len(runes) {
+		seg := strings.TrimSpace(string(runes[start:]))
+		if seg != "" {
+			bubbles = append(bubbles, seg)
+		}
+	}
+	if len(bubbles) == 0 {
+		return []string{text}
+	}
+	// 極端に短いバブル（1文字とか）が連続するのは不自然なので結合する
+	merged := make([]string, 0, len(bubbles))
+	for _, b := range bubbles {
+		if len(merged) > 0 && utf8.RuneCountInString(b) < 3 {
+			merged[len(merged)-1] = merged[len(merged)-1] + b
+			continue
+		}
+		merged = append(merged, b)
+	}
+	return merged
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, errorResponse{Error: msg})
 }
