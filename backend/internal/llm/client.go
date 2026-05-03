@@ -16,6 +16,8 @@ import (
 // logUsage は Anthropic API レスポンスのトークン使用量を観測用にログ出力する。
 // Prompt Caching のヒット率（cache_read_input_tokens）を体感確認するために導入。
 func logUsage(tag string, u anthropic.Usage) {
+	log.Printf("[anthropic usage] tag=%s input=%d output=%d cache_read=%d cache_creation=%d",
+		tag, u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens)
 }
 
 // Client は Anthropic SDK の薄いラッパ。Prompt Caching を強制で有効にする。
@@ -28,6 +30,16 @@ type Client struct {
 //
 // ANTHROPIC_DEBUG_LOG=1 で SDK のデバッグログを有効化（リクエスト/レスポンスのフルダンプ）。
 func New() (*Client, error) {
+	key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	if key == "" {
+		return nil, errors.New("ANTHROPIC_API_KEY is not set")
+	}
+	opts := []option.RequestOption{option.WithAPIKey(key)}
+	if os.Getenv("ANTHROPIC_DEBUG_LOG") == "1" {
+		opts = append(opts, option.WithDebugLog(log.New(os.Stderr, "[anthropic-sdk] ", log.LstdFlags)))
+	}
+	c := anthropic.NewClient(opts...)
+	return &Client{sdk: c}, nil
 }
 
 // Turn は1名分のLLM呼び出しに必要な入力をまとめた構造体。
@@ -68,6 +80,27 @@ type GenerateOptions struct {
 // 注意: SDK の `default:"ephemeral"` タグは自動適用されないため、必ず
 // NewCacheControlEphemeralParam() を経由して Type="ephemeral" を明示的にセットする。
 func buildMessages(turns []Turn) []anthropic.MessageParam {
+	cc := anthropic.NewCacheControlEphemeralParam()
+	cc.TTL = anthropic.CacheControlEphemeralTTLTTL1h
+
+	msgs := make([]anthropic.MessageParam, 0, len(turns))
+	last := len(turns) - 1
+	for i, t := range turns {
+		tb := anthropic.TextBlockParam{Text: t.Text}
+		if i == last {
+			tb.CacheControl = cc
+		}
+		block := anthropic.ContentBlockParamUnion{OfText: &tb}
+		role := anthropic.MessageParamRoleUser
+		if t.Role == "assistant" {
+			role = anthropic.MessageParamRoleAssistant
+		}
+		msgs = append(msgs, anthropic.MessageParam{
+			Role:    role,
+			Content: []anthropic.ContentBlockParamUnion{block},
+		})
+	}
+	return msgs
 }
 
 // buildSystemBlocks は SystemFixed/SystemVariable から SDK の TextBlockParam スライスを組み立てる。
@@ -78,12 +111,59 @@ func buildMessages(turns []Turn) []anthropic.MessageParam {
 // Type="ephemeral" を明示的にセットする必要がある。これを忘れるとリクエスト JSON に type が含まれず、
 // API 側でキャッシュ指定として認識されない（cache_creation_input_tokens=0 になる）。
 func buildSystemBlocks(opts GenerateOptions) []anthropic.TextBlockParam {
+	cc := anthropic.NewCacheControlEphemeralParam()
+	cc.TTL = anthropic.CacheControlEphemeralTTLTTL1h
+
+	blocks := []anthropic.TextBlockParam{
+		{
+			Text:         opts.SystemFixed,
+			CacheControl: cc,
+		},
+	}
+	if strings.TrimSpace(opts.SystemVariable) != "" {
+		blocks = append(blocks, anthropic.TextBlockParam{
+			Text: opts.SystemVariable,
+		})
+	}
+	return blocks
 }
 
 // Generate は1ターンのLLM応答を生成する。System prompt は ephemeral cache_control 付きで送る。
 // 戻り値の anthropic.Usage は今回コール分のトークン消費（input/output/cache_read/cache_creation）。
 // 呼び出し側は TokenUsage に変換して response に乗せたり、累積に加算したりする。
 func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (string, anthropic.Usage, error) {
+	if opts.MaxTokens <= 0 {
+		opts.MaxTokens = 512
+	}
+	msgs := buildMessages(opts.Messages)
+
+	params := anthropic.MessageNewParams{
+		Model:     opts.Model,
+		MaxTokens: opts.MaxTokens,
+		System:    buildSystemBlocks(opts),
+		Messages:  msgs,
+	}
+	if opts.Temperature > 0 {
+		params.Temperature = anthropic.Float(opts.Temperature)
+	}
+
+	resp, err := c.sdk.Messages.New(ctx, params)
+	if err != nil {
+		return "", anthropic.Usage{}, fmt.Errorf("anthropic message create: %w", err)
+	}
+	logUsage("generate", resp.Usage)
+
+	var out strings.Builder
+	for _, blk := range resp.Content {
+		if blk.Type == "text" {
+			out.WriteString(blk.Text)
+		}
+	}
+	text := strings.TrimSpace(out.String())
+	if text == "" {
+		return "", resp.Usage, errors.New("empty response from model")
+	}
+	return text, resp.Usage, nil
 }
 
 // ToolSpec は GenerateWithTool に渡すツール定義。Properties は JSON Schema の properties オブジェクト相当のマップ。
@@ -107,4 +187,64 @@ type ToolUseResult struct {
 // 戻り値: 最初に出現した tool_use ブロックの ToolUseResult、および今回コール分の anthropic.Usage。
 // 注意: System prompt には ephemeral cache_control が常に付与される。
 func (c *Client) GenerateWithTool(ctx context.Context, opts GenerateOptions, tools []ToolSpec, forcedTool string) (ToolUseResult, anthropic.Usage, error) {
+	if opts.MaxTokens <= 0 {
+		opts.MaxTokens = 512
+	}
+	msgs := buildMessages(opts.Messages)
+
+	// 最後のツールに cache_control を付ける。
+	// Anthropic のキャッシュプレフィックス順序は tools→system→messages なので、
+	// system だけに cache_control を付けても、tools 部分が cache の breakpoint を持たないと
+	// 一部モデル/サイズの組合せでキャッシュが効かないことがある。最後の tool に breakpoint を置くと
+	// tools 全体までを安定して cache prefix に含められる。
+	sdkTools := make([]anthropic.ToolUnionParam, 0, len(tools))
+	for i, t := range tools {
+		tp := &anthropic.ToolParam{
+			Name:        t.Name,
+			Description: anthropic.String(t.Description),
+			InputSchema: anthropic.ToolInputSchemaParam{
+				Properties: t.Properties,
+				Required:   t.Required,
+			},
+		}
+		// 最後のツールにのみ cache_control を付与
+		if i == len(tools)-1 {
+			ccTool := anthropic.NewCacheControlEphemeralParam()
+			ccTool.TTL = anthropic.CacheControlEphemeralTTLTTL1h
+			tp.CacheControl = ccTool
+		}
+		sdkTools = append(sdkTools, anthropic.ToolUnionParam{OfTool: tp})
+	}
+
+	var toolChoice anthropic.ToolChoiceUnionParam
+	if forcedTool != "" {
+		toolChoice = anthropic.ToolChoiceParamOfTool(forcedTool)
+	} else {
+		toolChoice = anthropic.ToolChoiceUnionParam{OfAny: &anthropic.ToolChoiceAnyParam{}}
+	}
+
+	params := anthropic.MessageNewParams{
+		Model:      opts.Model,
+		MaxTokens:  opts.MaxTokens,
+		System:     buildSystemBlocks(opts),
+		Messages:   msgs,
+		Tools:      sdkTools,
+		ToolChoice: toolChoice,
+	}
+	if opts.Temperature > 0 {
+		params.Temperature = anthropic.Float(opts.Temperature)
+	}
+
+	resp, err := c.sdk.Messages.New(ctx, params)
+	if err != nil {
+		return ToolUseResult{}, anthropic.Usage{}, fmt.Errorf("anthropic message create: %w", err)
+	}
+	logUsage("generate_tool", resp.Usage)
+
+	for _, blk := range resp.Content {
+		if blk.Type == "tool_use" {
+			return ToolUseResult{Name: blk.Name, Input: blk.Input}, resp.Usage, nil
+		}
+	}
+	return ToolUseResult{}, resp.Usage, errors.New("no tool_use block in response")
 }
