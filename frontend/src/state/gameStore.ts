@@ -265,6 +265,23 @@ export const useGameStore = create<GameState>()(
       // 永続化された履歴が現スキーマ（texts: string[]）に合致しない場合は破棄する。
       // バージョン不一致 / 旧フォーマット混入 / HMR で残った旧オブジェクトのいずれにも対応。
       migrate: (persisted, version) => {
+        const p = persisted as Partial<GameState> | undefined;
+        if (!p) return p as never;
+        const looksValid = Array.isArray(p.history)
+          ? p.history.every(
+              (t) => t && Array.isArray((t as ChatTurn).texts),
+            )
+          : true;
+        if (version !== 4 || !looksValid) {
+          return {
+            ...p,
+            history: [],
+            gamePhase: "playing" as GamePhase,
+            discussion: emptyDiscussion,
+            learnedMemos: [],
+          } as never;
+        }
+        return p as never;
       },
     },
   ),
