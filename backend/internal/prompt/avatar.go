@@ -241,6 +241,39 @@ IT系の中堅企業で営業を担当しています。
 // BuildAvatarSystemPrompt はアバターの人格 + 自分のプロフィール + 相手の公開プロフィールを結合した system prompt を返す。
 // 相手の「刺さる軸／嫌う軸／性格特徴」など秘匿情報は含めない（プレイヤーが探り当てるべき情報）。
 func BuildAvatarSystemPrompt(a AvatarProfile, partnerPublic PublicProfile) string {
+	var b strings.Builder
+	b.WriteString(avatarPersonaCore)
+	b.WriteString("\n\n")
+	b.WriteString(a.ProfileBlock())
+	b.WriteString("\n")
+	b.WriteString("## マッチした相手のプロフィール（アプリ上で見えている公開情報）\n")
+	if partnerPublic.DisplayName != "" {
+		b.WriteString("- 名前：")
+		b.WriteString(partnerPublic.DisplayName)
+		b.WriteString("\n")
+	}
+	if partnerPublic.Age > 0 {
+		b.WriteString("- 年齢：")
+		b.WriteString(itoa(partnerPublic.Age))
+		b.WriteString("歳\n")
+	}
+	if partnerPublic.Occupation != "" {
+		b.WriteString("- 職業：")
+		b.WriteString(partnerPublic.Occupation)
+		b.WriteString("\n")
+	}
+	if partnerPublic.Bio != "" {
+		b.WriteString("- 自己紹介：")
+		b.WriteString(partnerPublic.Bio)
+		b.WriteString("\n")
+	}
+	if len(partnerPublic.Hobbies) > 0 {
+		b.WriteString("- 趣味：")
+		b.WriteString(strings.Join(partnerPublic.Hobbies, "、"))
+		b.WriteString("\n")
+	}
+	b.WriteString("（相手を呼ぶ時は名前＋『さん』で呼ぶ。「○○さん」のようなプレースホルダーで埋めてはならない）\n")
+	return b.String()
 }
 
 // BuildAvatarLearnedSection は、これまでにタカシが学んだ知識を1セクションの文字列として返す。
@@ -249,10 +282,46 @@ func BuildAvatarSystemPrompt(a AvatarProfile, partnerPublic PublicProfile) strin
 // 戻り値はそのまま LLM クライアントの SystemVariable に入れる想定。
 // この文字列には cache_control が付かないので、毎ターン変化してもキャッシュ無効化が起きない。
 func BuildAvatarLearnedSection(memos []string) string {
+	if len(memos) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## あなたが過去に学んだこと（自分用メモ）\n")
+	b.WriteString("以下は、過去のターンであなた自身がコーチ（プレイヤー）から学び、自分用に書き残したメモです。\n")
+	b.WriteString("これらは「初期ペルソナの癖」を上書きしてよい：すでに身についた経験として、自然に行動に反映させること。\n\n")
+	for _, m := range memos {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		b.WriteString("- ")
+		b.WriteString(m)
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 // itoa は標準ライブラリ依存を最小化するためのローカルヘルパ。
 func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }
 
 // DiscussionTurn は1往復ぶんの議論履歴。
@@ -266,4 +335,39 @@ type DiscussionTurn struct {
 // および（あれば）これまでの議論履歴を1つの "user" メッセージにまとめた本文を返す。
 // partnerMessage が空の場合（初回ターン）は、アドバイスのみが渡される。
 func BuildAvatarUserContent(partnerMessage, advice string, discussion []DiscussionTurn) string {
+	var b strings.Builder
+	if partnerMessage != "" {
+		b.WriteString(partnerMessage)
+	}
+	if advice != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("[コーチからのアドバイス（相手には見せない）: ")
+		b.WriteString(advice)
+		b.WriteString("]")
+	}
+	if len(discussion) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("[これまでの議論（相手には見せない。あなたとコーチの内的なやりとり）]\n")
+		for _, t := range discussion {
+			switch t.Role {
+			case "avatar_question":
+				b.WriteString("- あなた（タカシ）→コーチ：")
+			case "user_reply":
+				b.WriteString("- コーチ→あなた：")
+			default:
+				b.WriteString("- ")
+			}
+			b.WriteString(t.Text)
+			b.WriteString("\n")
+		}
+	}
+	if b.Len() == 0 {
+		// アドバイスも相手メッセージも無い完全な初回はあり得ない想定だが念のため
+		b.WriteString("[コーチからのアドバイス（相手には見せない）: 自然に挨拶してください]")
+	}
+	return b.String()
 }

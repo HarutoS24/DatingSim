@@ -46,4 +46,8 @@ var PersonaRegistry = map[string]Persona{
 
 // GetPersona は ID に対応するペルソナを返す。見つからなければデフォルト persona_001 を返す。
 func GetPersona(id string) Persona {
+	if p, ok := PersonaRegistry[id]; ok {
+		return p
+	}
+	return PersonaRegistry["persona_001"]
 }

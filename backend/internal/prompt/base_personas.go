@@ -63,4 +63,10 @@ var BasePersonaRegistry = []BasePersona{
 
 // GetBasePersona は ID で基底ペルソナを取得する。見つからなければ nil を返す。
 func GetBasePersona(id string) *BasePersona {
+	for i := range BasePersonaRegistry {
+		if BasePersonaRegistry[i].ID == id {
+			return &BasePersonaRegistry[i]
+		}
+	}
+	return nil
 }

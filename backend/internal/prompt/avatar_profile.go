@@ -30,8 +30,32 @@ var DefaultAvatar = AvatarProfile{
 
 // PublicProfile はアバターの公開可能な情報。
 func (a AvatarProfile) PublicProfile() PublicProfile {
+	return PublicProfile{
+		Side:        "avatar",
+		DisplayName: a.DisplayName,
+		Age:         a.Age,
+		Occupation:  a.Occupation,
+		Bio:         a.Bio,
+		Hobbies:     a.Hobbies,
+		PhotoSeed:   "avatar_default",
+	}
 }
 
 // ProfileBlock は system prompt に挿入するための「自分のプロフィール」セクションを返す。
 func (a AvatarProfile) ProfileBlock() string {
+	var b strings.Builder
+	b.WriteString("## あなた自身のプロフィール（マッチングアプリ上で相手から見えている情報）\n")
+	fmt.Fprintf(&b, "- 名前：%s\n", a.DisplayName)
+	fmt.Fprintf(&b, "- 年齢：%d歳\n", a.Age)
+	fmt.Fprintf(&b, "- 職業：%s\n", a.Occupation)
+	if a.Bio != "" {
+		fmt.Fprintf(&b, "- 自己紹介：%s\n", a.Bio)
+	}
+	if len(a.Hobbies) > 0 {
+		b.WriteString("- 趣味：")
+		b.WriteString(strings.Join(a.Hobbies, "、"))
+		b.WriteString("\n")
+	}
+	b.WriteString("（注：このプロフィールに書いてない設定や趣味を会話中で勝手にでっち上げないこと。聞かれて該当が無ければ「プロフィールには書いてないけど…」と素直に追加情報として伝える）\n")
+	return b.String()
 }
