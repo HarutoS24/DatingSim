@@ -1,0 +1,25 @@
+# Node / Vite
+node_modules/
+dist/
+.vite/
+*.log
+
+# Go
+backend/server
+backend/*.exe
+backend/tmp/
+
+# Env
+.env
+.env.local
+backend/.env
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/settings.json
+
+# Build outputs
+build/
+out/
